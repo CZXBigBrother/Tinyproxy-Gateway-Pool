@@ -1,57 +1,57 @@
-# Tinyproxy 动态代理池
+# Tinyproxy Dynamic Gateway Pool
 
-[English](README_EN.md)
+[中文](README.md)
 
-这是一个尽量小、但能直接运行的 Python 代理池：
+A small, directly deployable Python proxy pool:
 
-- FastAPI 在 `8000` 提供节点心跳、注销、查询和健康接口。
-- 同一进程在 `9988` 提供带 BasicAuth 的 HTTP 前向代理，并支持 HTTPS `CONNECT`。
-- 每台 Ubuntu/Tinyproxy 节点运行一个 systemd 心跳代理：启动后立即注册，每 60 秒上报一次，正常关机/重启时主动注销。
-- 中心服务每 5 秒对池中所有 Tinyproxy 做一次 TCP 探测；连不上立即删除。网关转发时连不上节点也会立即删除并尝试下一个。
-- 节点超过 130 秒没有心跳会被删除。节点池只保存在内存中；中心重启后，节点会在下一次心跳自动恢复。
+- FastAPI exposes node heartbeat, unregister, listing, and health endpoints on port `8000`.
+- The same process runs an authenticated HTTP forward proxy on port `9988`, including HTTPS `CONNECT` tunneling.
+- Every Ubuntu/Tinyproxy node runs a systemd heartbeat agent. It registers immediately at startup, reports every 60 seconds, and unregisters during a graceful shutdown or restart.
+- The central service probes every Tinyproxy TCP port every 5 seconds. An unreachable node is removed immediately. The gateway also removes a node when a forwarding connection fails and tries the next candidate.
+- A node is removed after 130 seconds without a heartbeat. The pool is stored in process memory; nodes register again after the central service restarts.
 
-## 网络拓扑
+## Network topology
 
 ```mermaid
 flowchart LR
-    Client["Python requests 客户端"]
-    Internet["目标网站 / Internet"]
+    Client["Python requests client"]
+    Internet["Destination / Internet"]
 
-    subgraph Center["中心服务器"]
-        Gateway["代理网关<br/>TCP 9988<br/>Gateway BasicAuth"]
-        API["FastAPI 控制面<br/>TCP 8000<br/>Bearer Token"]
-        Pool["内存节点池<br/>轮询选择 + 5 秒健康扫描"]
-        LocalProxy["可选：同机 Tinyproxy<br/>127.0.0.1:8888"]
-        LocalAgent["同机心跳代理<br/>60 秒心跳"]
+    subgraph Center["Central server"]
+        Gateway["Proxy gateway<br/>TCP 9988<br/>Gateway BasicAuth"]
+        API["FastAPI control plane<br/>TCP 8000<br/>Bearer token"]
+        Pool["In-memory node pool<br/>Round robin + 5-second probes"]
+        LocalProxy["Optional local Tinyproxy<br/>127.0.0.1:8888"]
+        LocalAgent["Local heartbeat agent<br/>60-second heartbeat"]
         Gateway --> Pool
         API --> Pool
         Pool --> LocalProxy
-        LocalAgent -->|"注册 / 心跳 / 注销"| API
+        LocalAgent -->|"Register / heartbeat / unregister"| API
     end
 
-    subgraph Remote["远程 Tinyproxy 节点，可有多台"]
-        RemoteAgent["tinyproxy-pool-agent<br/>systemd 服务"]
+    subgraph Remote["Remote Tinyproxy nodes, one or more"]
+        RemoteAgent["tinyproxy-pool-agent<br/>systemd service"]
         RemoteProxy["Tinyproxy<br/>TCP 8888"]
-        RemoteAgent -->|"本机存活检查"| RemoteProxy
+        RemoteAgent -->|"Local availability check"| RemoteProxy
     end
 
-    Client -->|"HTTP 代理 / HTTPS CONNECT<br/>Gateway 用户名密码"| Gateway
-    Pool -->|"上游 BasicAuth"| RemoteProxy
-    RemoteAgent -->|"每 60 秒 Bearer Token 心跳"| API
+    Client -->|"HTTP proxy / HTTPS CONNECT<br/>Gateway credentials"| Gateway
+    Pool -->|"Upstream BasicAuth"| RemoteProxy
+    RemoteAgent -->|"Bearer-token heartbeat every 60 seconds"| API
     LocalProxy --> Internet
     RemoteProxy --> Internet
 ```
 
-客户端只需要访问中心的 `9988`。中心通过节点池选择一台 Tinyproxy，再由该节点访问目标网站。节点的 `8888` 应仅允许中心服务器访问；如果 Tinyproxy 与中心同机部署，建议只监听 `127.0.0.1:8888`。
+Clients only connect to port `9988` on the central server. The gateway selects a Tinyproxy node from the pool, and that node connects to the destination. Port `8888` on a remote node should only allow connections from the central server. For a colocated node, bind Tinyproxy to `127.0.0.1:8888`.
 
-## 1. 直接部署中心服务
+## 1. Install the central service directly
 
-中心机需要开放：
+The central server must allow:
 
-- `9988/tcp`：供代理客户端访问。
-- `8000/tcp`：供 Tinyproxy 节点心跳。生产环境建议限制来源 IP，或者放在 HTTPS 反向代理后面。
+- `9988/tcp` from proxy clients.
+- `8000/tcp` from Tinyproxy heartbeat agents. In production, restrict source addresses or put this endpoint behind HTTPS.
 
-把完整项目上传到 Ubuntu 22.04 或更高版本的中心服务器，然后运行：
+Upload the complete project to an Ubuntu 22.04 or newer server, then run:
 
 ```bash
 sudo GATEWAY_USERNAME='client_user' \
@@ -62,25 +62,25 @@ sudo GATEWAY_USERNAME='client_user' \
   ./install_server.sh
 ```
 
-安装脚本会自动完成：
+The installer:
 
-- 使用 apt 安装 Python、venv 和系统依赖。
-- 把程序安装到 `/opt/tinyproxy-pool`。
-- 创建专用的无登录权限用户 `proxy-pool`。
-- 创建 `/opt/tinyproxy-pool/venv` 并安装 Python 依赖。
-- 把密码和令牌写入 `/etc/tinyproxy-pool.env`，权限为 `0640`。
-- 创建并启动 `tinyproxy-pool.service`，服务器重启后自动启动。
+- Installs Python, venv, and system dependencies with apt.
+- Installs the application under `/opt/tinyproxy-pool`.
+- Creates a dedicated, non-login `proxy-pool` system user.
+- Creates `/opt/tinyproxy-pool/venv` and installs Python dependencies.
+- Stores credentials in `/etc/tinyproxy-pool.env` with mode `0640`.
+- Creates and starts `tinyproxy-pool.service`, enabled at boot.
 
-查看运行状态和日志：
+Check status and logs:
 
 ```bash
 sudo systemctl status tinyproxy-pool
 sudo journalctl -u tinyproxy-pool -f
 ```
 
-更新代码后，上传新版项目并使用相同环境变量重新执行 `install_server.sh` 即可。脚本会更新代码和依赖，然后重启服务。
+To update the application, upload the new project and run `install_server.sh` again with the same environment variables. The script updates the application and dependencies, then restarts the service.
 
-如需修改端口：
+Custom ports can be supplied explicitly:
 
 ```bash
 sudo GATEWAY_USERNAME='client_user' \
@@ -91,9 +91,9 @@ sudo GATEWAY_USERNAME='client_user' \
   ./install_server.sh --api-port 8000 --gateway-port 9988
 ```
 
-FastAPI 和 9988 网关运行在同一个 systemd 进程中。不要自行增加多个 Uvicorn worker；多个进程会各自维护不同的内存池，并争抢 9988 端口。
+FastAPI and the port `9988` gateway run in the same systemd process. Do not add multiple Uvicorn workers: each process would have a different in-memory pool and would contend for port `9988`.
 
-检查服务：
+Check the API:
 
 ```bash
 curl http://127.0.0.1:8000/health
@@ -101,9 +101,9 @@ curl -H 'Authorization: Bearer long_random_token' \
   http://127.0.0.1:8000/api/v1/nodes
 ```
 
-## 2. 安装 Tinyproxy 节点
+## 2. Install a Tinyproxy node
 
-把整个项目目录上传到每台 Ubuntu 节点，执行：
+Upload the complete project to every Ubuntu node and run:
 
 ```bash
 sudo HEARTBEAT_TOKEN='long_random_token' \
@@ -118,79 +118,79 @@ sudo HEARTBEAT_TOKEN='long_random_token' \
   --configure-ufw
 ```
 
-关键点：
+Important configuration rules:
 
-- `HEARTBEAT_TOKEN` 必须等于中心的 `HEARTBEAT_TOKEN`。
-- Tinyproxy 的 `--username/--password` 必须等于中心的 `UPSTREAM_PROXY_USERNAME/UPSTREAM_PROXY_PASSWORD`。
-- `--allow` 是中心服务器连接该 Tinyproxy 时显示的来源 IP/CIDR，不是普通客户端 IP。客户端不会直接访问 Tinyproxy。
-- `--advertise-host` 是中心服务器能够连接到的本节点地址。若不填，FastAPI 使用心跳请求的来源 IP；经过 NAT、CDN或反向代理时应明确填写。
-- 如节点和中心在内网，优先使用内网 IP，不要把 Tinyproxy 暴露到公网。
+- The node `HEARTBEAT_TOKEN` must equal the central service `HEARTBEAT_TOKEN`.
+- Tinyproxy `--username/--password` must equal the central `UPSTREAM_PROXY_USERNAME/UPSTREAM_PROXY_PASSWORD`.
+- `--allow` is the source IP/CIDR used by the central server when it connects to this Tinyproxy node. It is not a client IP; clients never connect directly to Tinyproxy.
+- `--advertise-host` must be reachable from the central server. If omitted, FastAPI uses the heartbeat request's source address. Set it explicitly when NAT, a CDN, or a reverse proxy is involved.
+- Prefer private addresses when the central server and nodes share a private network. Do not expose Tinyproxy publicly unless necessary.
 
-查看状态：
+Check the node:
 
 ```bash
 sudo systemctl status tinyproxy tinyproxy-pool-agent
 sudo journalctl -u tinyproxy-pool-agent -f
 ```
 
-心跳代理的配置保存在 `/etc/tinyproxy-pool-agent.env`，权限为 `0600`。修改后执行：
+The heartbeat agent configuration is stored in `/etc/tinyproxy-pool-agent.env` with mode `0600`. After changing it, run:
 
 ```bash
 sudo systemctl restart tinyproxy-pool-agent
 ```
 
-正常执行 `reboot`/`shutdown` 时，systemd 会向心跳代理发送终止信号，代理会尽力调用注销接口。断电、内核崩溃等情况无法主动通知，中心的 5 秒扫描会负责剔除。
+During a normal `reboot` or `shutdown`, systemd signals the heartbeat agent and it makes a best-effort unregister request. A power loss or kernel crash cannot send that request, so the central 5-second probe removes the unavailable node.
 
-## 3. 重启、关闭与恢复
+## 3. Restart, stop, and recover services
 
-### 中心服务
+### Central service
 
-重启中心服务：
+Restart the central service:
 
 ```bash
 sudo systemctl restart tinyproxy-pool
 ```
 
-中心节点池保存在内存中，因此重启后池会暂时为空。等待节点下一次心跳（最长约 60 秒），或者在各节点执行 `sudo systemctl restart tinyproxy-pool-agent` 立即重新注册。
+Because the node pool is in memory, it is empty immediately after a central restart. Wait for the next heartbeat, up to about 60 seconds, or run `sudo systemctl restart tinyproxy-pool-agent` on each node to register immediately.
 
-临时关闭和重新启动中心：
+Temporarily stop and start the central service:
 
 ```bash
 sudo systemctl stop tinyproxy-pool
 sudo systemctl start tinyproxy-pool
 ```
 
-禁止或恢复中心开机启动：
+Disable or restore startup at boot:
 
 ```bash
 sudo systemctl disable --now tinyproxy-pool
 sudo systemctl enable --now tinyproxy-pool
 ```
 
-### Tinyproxy 节点
+### Tinyproxy node
 
-重启节点服务并立即重新注册：
+Restart the node and register immediately:
 
 ```bash
 sudo systemctl restart tinyproxy
 sudo systemctl restart tinyproxy-pool-agent
 ```
 
-临时关闭节点时，应先停止心跳代理，让它主动从中心注销，再停止 Tinyproxy：
+For a graceful temporary shutdown, stop the heartbeat agent first so it can unregister, then stop Tinyproxy:
 
 ```bash
 sudo systemctl stop tinyproxy-pool-agent
 sudo systemctl stop tinyproxy
 ```
 
-恢复节点：
+Restore the node:
 
 ```bash
 sudo systemctl start tinyproxy
 sudo systemctl start tinyproxy-pool-agent
 ```
 
-永久禁用或重新启用节点开机启动：
+Permanently disable or re-enable startup at boot:
 
 ```bash
 sudo systemctl disable --now tinyproxy-pool-agent
@@ -200,18 +200,18 @@ sudo systemctl enable --now tinyproxy
 sudo systemctl enable --now tinyproxy-pool-agent
 ```
 
-中心和节点部署在同一台服务器时，只关闭 `tinyproxy` 和 `tinyproxy-pool-agent` 即可；不要停止 `tinyproxy-pool`，否则客户端的 `9988` 入口也会关闭。
+If the central service and a Tinyproxy node share one server, stop only `tinyproxy` and `tinyproxy-pool-agent` to disable the node. Do not stop `tinyproxy-pool`, or the client-facing port `9988` will also be unavailable.
 
-### 手动重启或关闭操作系统
+### Manually reboot or shut down the operating system
 
 ```bash
 sudo reboot
 sudo shutdown -h now
 ```
 
-项目没有配置 cron 或 systemd timer，不会自动或定时重启服务器。以上命令只会在管理员手动执行时生效。
+The project does not install a cron job or systemd timer and never reboots a server automatically. These commands only run when an administrator invokes them manually.
 
-### 验证服务状态
+### Verify service state
 
 ```bash
 sudo systemctl status tinyproxy-pool
@@ -221,9 +221,9 @@ curl -H 'Authorization: Bearer long_random_token' \
   http://127.0.0.1:8000/api/v1/nodes
 ```
 
-## 4. 客户端调用
+## 4. Client usage
 
-先用 curl 检查代理出口：
+First, use curl to check the proxy's egress address:
 
 ```bash
 curl -v \
@@ -244,17 +244,17 @@ response.raise_for_status()
 print(response.json())
 ```
 
-这里 `https` 对应的代理 URL 仍然是 `http://...:9988`，这是标准 HTTP 代理用 `CONNECT` 隧道承载 HTTPS 的写法。账号或密码含特殊字符时，需要先做 URL 编码。
+The proxy URL for an HTTPS destination is still `http://...:9988`. This is the standard HTTP proxy configuration: HTTPS is carried through a `CONNECT` tunnel. URL-encode special characters in usernames and passwords.
 
 ## 5. API
 
-除 `/health` 外，以下接口都需要 `Authorization: Bearer <HEARTBEAT_TOKEN>`：
+All endpoints except `/health` require `Authorization: Bearer <HEARTBEAT_TOKEN>`:
 
-- `POST /api/v1/nodes/heartbeat`：注册或刷新节点。
-- `DELETE /api/v1/nodes/{node_id}`：注销节点。
-- `GET /api/v1/nodes`：查看当前池。
+- `POST /api/v1/nodes/heartbeat`: register or refresh a node.
+- `DELETE /api/v1/nodes/{node_id}`: unregister a node.
+- `GET /api/v1/nodes`: list the current pool.
 
-手工注册示例：
+Manual registration example:
 
 ```bash
 curl -X POST http://127.0.0.1:8000/api/v1/nodes/heartbeat \
@@ -263,7 +263,7 @@ curl -X POST http://127.0.0.1:8000/api/v1/nodes/heartbeat \
   -d '{"node_id":"node-1","host":"198.51.100.20","port":8888}'
 ```
 
-## 6. 验证
+## 6. Verification
 
 ```bash
 pip install -r requirements-dev.txt
@@ -273,8 +273,8 @@ bash -n install_server.sh
 python3 -m compileall -q proxy_service agent
 ```
 
-## 当前边界
+## Current limitations
 
-- 节点池是单进程内存状态，适合最简单的单实例部署。若要运行多个中心实例，应把节点状态和选择逻辑迁移到 Redis，并让每个实例使用独立的 9988 监听地址或负载均衡入口。
-- 中心的 5 秒探测确认 Tinyproxy TCP 端口可连接；真实出口质量由客户端请求体现。可以后续增加目标 URL 探测、失败次数阈值和延迟权重。
-- 心跳令牌通过 HTTP 发送时是明文可见的，跨公网必须使用 HTTPS 或 VPN/私网。
+- The node pool is single-process, in-memory state intended for a simple single-instance deployment. A multi-instance central service should move node state and selection into Redis and use separate gateway listeners or a load-balanced entry point.
+- The 5-second central probe confirms that the Tinyproxy TCP port accepts connections. Actual egress quality is observed through client requests. Target URL checks, failure thresholds, and latency weighting can be added later.
+- A heartbeat token sent over plain HTTP is visible on the network. Use HTTPS, a VPN, or a private network across untrusted networks.
